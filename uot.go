@@ -2,6 +2,8 @@ package anytls
 
 import (
 	"context"
+	"errors"
+	"net"
 	"sync"
 
 	"github.com/sagernet/sing/common/buf"
@@ -50,7 +52,13 @@ func proxyUOTToPacket(inbound *uot.Conn, outbound PacketConn) error {
 			return err
 		}
 		if err := outbound.WritePacket(packet.Bytes(), destination); err != nil {
-			return err
+			// A target this server cannot send to (no IPv6 route, a name
+			// that does not resolve) costs that packet only, as UDP does;
+			// the tunnel ends only when the outbound itself is closed.
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			continue
 		}
 	}
 }
