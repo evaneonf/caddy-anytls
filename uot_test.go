@@ -10,6 +10,9 @@ import (
 
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/uot"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // noIPv6 fails every IPv6 write as a host without an IPv6 route does.
@@ -23,7 +26,8 @@ func (c noIPv6) WritePacket(p []byte, destination M.Socksaddr) error {
 }
 
 // One unreachable target in a UDP-over-TCP tunnel drops that packet only:
-// an IPv4 target sent to before or after it still answers.
+// an IPv4 target sent to before or after it still answers. The drop is
+// logged at debug, once for the target however many packets it is sent.
 func TestUDPOverTCPSurvivesUnreachableTarget(t *testing.T) {
 	serverPacketConn, handlerPacketConn := newPacketPipe()
 	defer closeTest(serverPacketConn)
@@ -40,6 +44,8 @@ func TestUDPOverTCPSurvivesUnreachableTarget(t *testing.T) {
 	}()
 
 	wrapper := newTestWrapper(t, []User{{Name: "alice", Password: "secret", Enabled: true}})
+	core, logs := observer.New(zapcore.DebugLevel)
+	wrapper.logger = zap.New(core)
 	wrapper.defaultSelection = outboundSelection{outbound: &testOutbound{
 		open: func(ctx context.Context) (PacketConn, error) {
 			return noIPv6{&packetConnAdapter{PacketConn: handlerPacketConn}}, nil
@@ -62,7 +68,7 @@ func TestUDPOverTCPSurvivesUnreachableTarget(t *testing.T) {
 	for _, step := range []struct {
 		to   M.Socksaddr
 		data string
-	}{{v4, "first"}, {v6, "lost"}, {v4, "second"}} {
+	}{{v4, "first"}, {v6, "lost"}, {v6, "lost again"}, {v4, "second"}} {
 		if _, err := pc.WriteTo([]byte(step.data), step.to.UDPAddr()); err != nil {
 			t.Fatalf("WriteTo(%s) error = %v", step.to, err)
 		}
@@ -82,5 +88,15 @@ func TestUDPOverTCPSurvivesUnreachableTarget(t *testing.T) {
 	}
 	if !got["first"] || !got["second"] {
 		t.Fatalf("answers = %v, want first and second", got)
+	}
+
+	// The relay sends in order: both drops came before the second answer.
+	drops := logs.FilterMessage("udp packet dropped").All()
+	if len(drops) != 1 {
+		t.Fatalf("%d drop entries for two packets to one target, want 1", len(drops))
+	}
+	fields := drops[0].ContextMap()
+	if fields["destination"] != v6.String() || fields["outcome"] != "dropped" || fields["error"] == nil {
+		t.Fatalf("drop entry fields = %v", fields)
 	}
 }

@@ -7,11 +7,18 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/uot"
 )
 
-func relayUDPOverTCP(ctx context.Context, inbound *uot.Conn, outbound PacketConn, onClose N.CloseHandlerFunc) {
+// maxReportedDrops bounds the targets one tunnel reports dropped packets for.
+const maxReportedDrops = 64
+
+// relayUDPOverTCP relays a UDP-over-TCP tunnel to outbound until either side
+// ends. onDrop, when not nil, is told of a packet dropped because its target
+// could not be sent to, once for each target of the tunnel.
+func relayUDPOverTCP(ctx context.Context, inbound *uot.Conn, outbound PacketConn, onClose N.CloseHandlerFunc, onDrop func(destination M.Socksaddr, err error)) {
 	var once sync.Once
 	done := make(chan struct{})
 	closeAll := func(err error) {
@@ -34,16 +41,19 @@ func relayUDPOverTCP(ctx context.Context, inbound *uot.Conn, outbound PacketConn
 	}()
 
 	go func() {
-		closeAll(proxyUOTToPacket(inbound, outbound))
+		closeAll(proxyUOTToPacket(inbound, outbound, onDrop))
 	}()
 	go func() {
 		closeAll(proxyPacketToUOT(outbound, inbound))
 	}()
 }
 
-func proxyUOTToPacket(inbound *uot.Conn, outbound PacketConn) error {
+func proxyUOTToPacket(inbound *uot.Conn, outbound PacketConn, onDrop func(destination M.Socksaddr, err error)) error {
 	packet := buf.NewPacket()
 	defer packet.Release()
+	// A client that keeps sending to a target it cannot reach is told of
+	// once, not at every packet.
+	var reported map[M.Socksaddr]struct{}
 
 	for {
 		packet.Reset()
@@ -57,6 +67,15 @@ func proxyUOTToPacket(inbound *uot.Conn, outbound PacketConn) error {
 			// the tunnel ends only when the outbound itself is closed.
 			if errors.Is(err, net.ErrClosed) {
 				return err
+			}
+			if onDrop != nil {
+				if _, ok := reported[destination]; !ok && len(reported) < maxReportedDrops {
+					if reported == nil {
+						reported = make(map[M.Socksaddr]struct{})
+					}
+					reported[destination] = struct{}{}
+					onDrop(destination, err)
+				}
 			}
 			continue
 		}
