@@ -177,7 +177,24 @@ func (h *proxyHandler) handleUDPOverTCP(ctx context.Context, conn net.Conn, sour
 			)
 		}
 	}
-	relayUDPOverTCP(ctx, uotConn, packetConn, closeOnce, onDrop)
+	ended := func(err error) {
+		if errors.Is(err, errUDPOutboundFailing) {
+			h.config.logger.Warn("udp over tcp ended: outbound failing",
+				zap.Uint64("connection_id", connectionID),
+				zap.String("event", "anytls_relay"),
+				zap.String("outcome", "error"),
+				zap.String("reason", "outbound_failing"),
+				zap.String("protocol", "udp_over_tcp_v2"),
+				zap.String("user", userFromContext(ctx)),
+				zap.String("outbound", outboundName),
+				zap.String("source", source.String()),
+				zap.Duration("duration", time.Since(startedAt)),
+				zap.Error(err),
+			)
+		}
+		closeOnce(err)
+	}
+	relayUDPOverTCP(ctx, uotConn, packetConn, ended, onDrop)
 }
 
 func (h *proxyHandler) dialContext(ctx context.Context, outbound StreamOutbound, destination M.Socksaddr) (net.Conn, error) {
