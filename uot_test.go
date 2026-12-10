@@ -144,85 +144,34 @@ func (c *testClock) await(t *testing.T, n int) {
 // tunnel that drops every packet.
 func TestUDPOverTCPEndsWhenEverySendFails(t *testing.T) {
 	clock := &testClock{now: time.Unix(1e9, 0), called: make(chan struct{}, 64)}
-	defer func(old func() time.Time) { uotNow = old }(uotNow)
-	uotNow = clock.Now
-
-	wrapper := newTestWrapper(t, []User{{Name: "alice", Password: "secret", Enabled: true}})
 	core, logs := observer.New(zapcore.InfoLevel)
-	wrapper.logger = zap.New(core)
-	wrapper.defaultSelection = outboundSelection{outbound: &testOutbound{
-		// Each tunnel its own outbound, answering IPv4 and failing IPv6.
-		open: func(ctx context.Context) (PacketConn, error) {
-			far, near := newPacketPipe()
-			go func() {
-				defer closeTest(far)
-				buffer := make([]byte, 2048)
-				for {
-					n, addr, err := far.ReadFrom(buffer)
-					if err != nil {
-						return
-					}
-					_, _ = far.WriteTo(buffer[:n], addr)
-				}
-			}()
-			return noIPv6{&packetConnAdapter{PacketConn: near}}, nil
-		},
-	}, name: "test"}
-	base := newChanListener()
-	defer closeTest(base)
-	go acceptLoop(wrapper.WrapListener(base))
-	client := newTestAnyTLSClient(t, base, "secret")
-	uotClient := &uot.Client{Dialer: anyTLSTestDialer{client: client}, Version: uot.Version}
-
-	v4 := M.ParseSocksaddr("1.1.1.1:3478").UDPAddr()
-	v6 := M.ParseSocksaddr("[2001:4860:4864:5:8000::1]:19302").UDPAddr()
-	open := func() net.PacketConn {
-		pc, err := uotClient.ListenPacket(context.Background(), M.SocksaddrFromNet(v4))
-		if err != nil {
-			t.Fatalf("ListenPacket() error = %v", err)
-		}
-		t.Cleanup(func() { closeTest(pc) })
-		return pc
-	}
-	send := func(pc net.PacketConn, to *net.UDPAddr, times int) {
-		t.Helper()
-		for range times {
-			if _, err := pc.WriteTo([]byte("ping"), to); err != nil {
-				t.Fatalf("WriteTo(%s) error = %v", to, err)
-			}
-		}
-	}
-	answered := func(pc net.PacketConn) error {
-		_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
-		_, _, err := pc.ReadFrom(make([]byte, 2048))
-		return err
-	}
+	open, _ := echoTunnels(t, zap.New(core), uotTiming{now: clock.Now})
 
 	// IPv6 failing on and on, with IPv4 going out in between: kept.
 	mixed := open()
-	send(mixed, v6, 3)
+	send(t, mixed, testV6, 3)
 	clock.await(t, 3)
-	send(mixed, v4, 1)
+	send(t, mixed, testV4, 1)
 	if err := answered(mixed); err != nil {
 		t.Fatalf("IPv4 after failed IPv6: %v", err)
 	}
 	clock.advance(time.Minute)
-	send(mixed, v6, 3)
+	send(t, mixed, testV6, 3)
 	clock.await(t, 3)
-	send(mixed, v4, 1)
+	send(t, mixed, testV4, 1)
 	if err := answered(mixed); err != nil {
 		t.Fatalf("a tunnel whose IPv4 packets went out was ended: %v", err)
 	}
 
 	// Nothing but failures, for 30 s: ended.
 	failing := open()
-	send(failing, v6, 3)
+	send(t, failing, testV6, 3)
 	clock.await(t, 3)
 	clock.advance(29 * time.Second)
-	send(failing, v6, 1)
+	send(t, failing, testV6, 1)
 	clock.await(t, 1)
 	clock.advance(time.Second)
-	send(failing, v6, 1)
+	send(t, failing, testV6, 1)
 	clock.await(t, 1)
 	// The relay logs the end as it ends the tunnel. The client's own read
 	// tells nothing here: the test's AnyTLS client closes a stream left
@@ -237,5 +186,186 @@ func TestUDPOverTCPEndsWhenEverySendFails(t *testing.T) {
 	ends := logs.FilterMessage("udp over tcp ended: outbound failing").All()
 	if len(ends) != 1 || ends[0].Level != zapcore.WarnLevel || ends[0].ContextMap()["reason"] != "outbound_failing" {
 		t.Fatalf("ends logged = %v, want one warning", ends)
+	}
+}
+
+var (
+	testV4 = M.ParseSocksaddr("1.1.1.1:3478").UDPAddr()
+	testV6 = M.ParseSocksaddr("[2001:4860:4864:5:8000::1]:19302").UDPAddr()
+)
+
+// echoTunnels starts a server whose outbound answers each IPv4 packet with
+// the same bytes and fails each IPv6 one, a new outbound for each tunnel, and
+// returns how to open a tunnel to it. A value on push has the outbound of an
+// open tunnel send its client one packet more, unasked.
+func echoTunnels(t *testing.T, logger *zap.Logger, timing uotTiming) (open func() net.PacketConn, push chan<- struct{}) {
+	t.Helper()
+	pushes := make(chan struct{})
+	wrapper := newTestWrapper(t, []User{{Name: "alice", Password: "secret", Enabled: true}})
+	wrapper.logger = logger
+	wrapper.uotTiming = timing
+	wrapper.defaultSelection = outboundSelection{outbound: &testOutbound{
+		open: func(ctx context.Context) (PacketConn, error) {
+			far, near := newPacketPipe()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer closeTest(far)
+				buffer := make([]byte, 2048)
+				for {
+					n, addr, err := far.ReadFrom(buffer)
+					if err != nil {
+						return
+					}
+					_, _ = far.WriteTo(buffer[:n], addr)
+				}
+			}()
+			go func() {
+				for {
+					select {
+					case <-pushes:
+						_, _ = far.WriteTo([]byte("pushed"), testV4)
+					case <-done:
+						return
+					}
+				}
+			}()
+			return noIPv6{&packetConnAdapter{PacketConn: near}}, nil
+		},
+	}, name: "test"}
+	base := newChanListener()
+	t.Cleanup(func() { closeTest(base) })
+	go acceptLoop(wrapper.WrapListener(base))
+	client := newTestAnyTLSClient(t, base, "secret")
+	uotClient := &uot.Client{Dialer: anyTLSTestDialer{client: client}, Version: uot.Version}
+	return func() net.PacketConn {
+		pc, err := uotClient.ListenPacket(context.Background(), M.SocksaddrFromNet(testV4))
+		if err != nil {
+			t.Fatalf("ListenPacket() error = %v", err)
+		}
+		t.Cleanup(func() { closeTest(pc) })
+		return pc
+	}, pushes
+}
+
+func send(t *testing.T, pc net.PacketConn, to *net.UDPAddr, times int) {
+	t.Helper()
+	for range times {
+		if _, err := pc.WriteTo([]byte("ping"), to); err != nil {
+			t.Fatalf("WriteTo(%s) error = %v", to, err)
+		}
+	}
+}
+
+func answered(pc net.PacketConn) error {
+	_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, _, err := pc.ReadFrom(make([]byte, 2048))
+	return err
+}
+
+// awaitLog waits, not long, for an entry with message.
+func awaitLog(t *testing.T, logs *observer.ObservedLogs, message string) observer.LoggedEntry {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if found := logs.FilterMessage(message).All(); len(found) > 0 {
+			return found[0]
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no %q logged", message)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A tunnel on which nothing has gone out or come back for five idle checks
+// in a row ends, logged at debug; a packet that goes out or comes back starts
+// the count again, and a packet that fails to send does not. Without it a
+// client stuck or cut off without its connection closing held its stream and
+// its outbound socket until TCP gave up.
+func TestUDPOverTCPEndsWhenIdle(t *testing.T) {
+	ticks := make(chan time.Time)
+	checked := make(chan int)
+	clock := &testClock{now: time.Unix(1e9, 0), called: make(chan struct{}, 64)}
+	timing := uotTiming{
+		now:         clock.Now,
+		idleTicker:  func() (<-chan time.Time, func()) { return ticks, func() {} },
+		idleChecked: func(idle int) { checked <- idle },
+	}
+	// check runs one idle check and returns the checks in a row it makes
+	// that found the tunnel idle.
+	check := func() int {
+		t.Helper()
+		select {
+		case ticks <- time.Time{}:
+		case <-time.After(3 * time.Second):
+			t.Fatal("no tunnel took the idle check")
+		}
+		return <-checked
+	}
+	core, logs := observer.New(zapcore.DebugLevel)
+	open, push := echoTunnels(t, zap.New(core), timing)
+	const idleEnd = "udp over tcp ended: idle"
+
+	used := open()
+	send(t, used, testV4, 1)
+	if err := answered(used); err != nil {
+		t.Fatal(err)
+	}
+	if idle := check(); idle != 0 {
+		t.Fatalf("a packet that went out and came back left %d idle checks", idle)
+	}
+	for range 4 {
+		check()
+	}
+	// A packet that only comes back, with none going out.
+	push <- struct{}{}
+	if err := answered(used); err != nil {
+		t.Fatalf("the pushed packet: %v", err)
+	}
+	if idle := check(); idle != 0 {
+		t.Fatalf("a packet that came back unasked left %d idle checks", idle)
+	}
+	for range 4 {
+		check()
+	}
+	// The answer comes back after the packet went out: both are marked.
+	send(t, used, testV4, 1)
+	if err := answered(used); err != nil {
+		t.Fatalf("a tunnel idle for four checks was ended: %v", err)
+	}
+	if idle := check(); idle != 0 {
+		t.Fatalf("a packet after four idle checks left %d", idle)
+	}
+	// Five idle checks in a row end it. The mark of the packet going out may
+	// land after the check that saw its answer, and cost one check more.
+	for checks := 1; ; checks++ {
+		if idle := check(); idle == idleTicksToEnd {
+			break
+		}
+		if checks == idleTicksToEnd+1 {
+			t.Fatalf("not ended after %d checks", checks)
+		}
+	}
+	ended := awaitLog(t, logs, idleEnd)
+	if ended.Level != zapcore.DebugLevel || ended.ContextMap()["reason"] != "idle" {
+		t.Fatalf("idle end logged as %v %v", ended.Level, ended.ContextMap())
+	}
+
+	// Packets that fail to send, one before each check: idle all the same.
+	failing := open()
+	for want := 1; want <= 5; want++ {
+		send(t, failing, testV6, 1)
+		clock.await(t, 1)
+		if idle := check(); idle != want {
+			t.Fatalf("with a failed send before each, idle checks = %d, want %d", idle, want)
+		}
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for logs.FilterMessage(idleEnd).Len() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("a tunnel whose every packet failed to send was not ended as idle")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

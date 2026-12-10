@@ -58,6 +58,9 @@ type ListenerWrapper struct {
 	registry         *sessionRegistry
 	detector         passwordHashDetector
 	service          *singanytls.Service
+	// uotTiming is the clocks of the UDP-over-TCP relay: the zero value is
+	// the real ones. Tests set their own.
+	uotTiming uotTiming
 }
 
 type outboundSelection struct {

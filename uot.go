@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common/buf"
@@ -30,14 +31,53 @@ const (
 // errUDPOutboundFailing ends a tunnel whose outbound has failed every packet.
 var errUDPOutboundFailing = errors.New("every UDP packet failed to send")
 
-// uotNow is the clock of the failing-send check. Tests set their own.
-var uotNow = time.Now
+// A tunnel on which no packet has gone out and none come back for
+// idleTicksToEnd ticks of idleTick in a row, between 5 and 6 minutes, ends.
+// Clients end their own idle tunnels; this is for one that cannot any more,
+// stuck or cut off without its connection closing, whose tunnel would
+// otherwise hold its stream and its outbound socket until TCP gives up.
+const (
+	idleTick       = time.Minute
+	idleTicksToEnd = 5
+)
+
+// errUDPIdle ends a tunnel that has carried nothing for idleTicksToEnd ticks.
+var errUDPIdle = errors.New("UDP tunnel idle")
+
+// uotTiming is the clocks of a UDP-over-TCP relay; a nil one is the real one.
+type uotTiming struct {
+	// now is the clock of the failing-send check.
+	now func() time.Time
+	// idleTicker ticks the idle check of a tunnel, until stop is called.
+	idleTicker func() (ticks <-chan time.Time, stop func())
+	// idleChecked is told of each idle check done, with the checks in a row
+	// that found the tunnel idle.
+	idleChecked func(idle int)
+}
+
+func (t uotTiming) withDefaults() uotTiming {
+	if t.now == nil {
+		t.now = time.Now
+	}
+	if t.idleTicker == nil {
+		t.idleTicker = func() (<-chan time.Time, func()) {
+			ticker := time.NewTicker(idleTick)
+			return ticker.C, ticker.Stop
+		}
+	}
+	if t.idleChecked == nil {
+		t.idleChecked = func(int) {}
+	}
+	return t
+}
 
 // relayUDPOverTCP relays a UDP-over-TCP tunnel to outbound until either side
-// ends, or until every packet has failed to send for failingForToEnd. onDrop,
+// ends, until every packet has failed to send for failingForToEnd, or until
+// it has carried nothing for idleTicksToEnd ticks. onDrop,
 // when not nil, is told of a packet dropped because its target could not be
 // sent to, once for each target of the tunnel.
-func relayUDPOverTCP(ctx context.Context, inbound *uot.Conn, outbound PacketConn, onClose N.CloseHandlerFunc, onDrop func(destination M.Socksaddr, err error)) {
+func relayUDPOverTCP(ctx context.Context, inbound *uot.Conn, outbound PacketConn, timing uotTiming, onClose N.CloseHandlerFunc, onDrop func(destination M.Socksaddr, err error)) {
+	timing = timing.withDefaults()
 	var once sync.Once
 	done := make(chan struct{})
 	closeAll := func(err error) {
@@ -51,23 +91,44 @@ func relayUDPOverTCP(ctx context.Context, inbound *uot.Conn, outbound PacketConn
 		})
 	}
 
+	// active is set by a packet that goes out or comes back, and cleared at
+	// each tick.
+	var active atomic.Bool
 	go func() {
-		select {
-		case <-ctx.Done():
-			closeAll(ctx.Err())
-		case <-done:
+		ticks, stop := timing.idleTicker()
+		defer stop()
+		idle := 0
+		for {
+			select {
+			case <-ctx.Done():
+				closeAll(ctx.Err())
+				return
+			case <-done:
+				return
+			case <-ticks:
+				if active.Swap(false) {
+					idle = 0
+				} else {
+					idle++
+				}
+				timing.idleChecked(idle)
+				if idle >= idleTicksToEnd {
+					closeAll(fmt.Errorf("%w for %d checks", errUDPIdle, idle))
+					return
+				}
+			}
 		}
 	}()
 
 	go func() {
-		closeAll(proxyUOTToPacket(inbound, outbound, onDrop))
+		closeAll(proxyUOTToPacket(inbound, outbound, timing.now, &active, onDrop))
 	}()
 	go func() {
-		closeAll(proxyPacketToUOT(outbound, inbound))
+		closeAll(proxyPacketToUOT(outbound, inbound, &active))
 	}()
 }
 
-func proxyUOTToPacket(inbound *uot.Conn, outbound PacketConn, onDrop func(destination M.Socksaddr, err error)) error {
+func proxyUOTToPacket(inbound *uot.Conn, outbound PacketConn, now func() time.Time, active *atomic.Bool, onDrop func(destination M.Socksaddr, err error)) error {
 	packet := buf.NewPacket()
 	defer packet.Release()
 	// A client that keeps sending to a target it cannot reach is told of
@@ -93,12 +154,12 @@ func proxyUOTToPacket(inbound *uot.Conn, outbound PacketConn, onDrop func(destin
 			if errors.Is(err, net.ErrClosed) {
 				return err
 			}
-			now := uotNow()
+			at := now()
 			if failures == 0 {
-				failingSince = now
+				failingSince = at
 			}
 			failures++
-			if failing := now.Sub(failingSince); failures >= failingSendsToEnd && failing >= failingForToEnd {
+			if failing := at.Sub(failingSince); failures >= failingSendsToEnd && failing >= failingForToEnd {
 				return fmt.Errorf("%w for %s (%d packets), the last to %s: %w", errUDPOutboundFailing, failing.Round(time.Second), failures, destination, err)
 			}
 			if onDrop != nil {
@@ -113,10 +174,11 @@ func proxyUOTToPacket(inbound *uot.Conn, outbound PacketConn, onDrop func(destin
 			continue
 		}
 		failures = 0
+		active.Store(true)
 	}
 }
 
-func proxyPacketToUOT(inbound PacketConn, outbound *uot.Conn) error {
+func proxyPacketToUOT(inbound PacketConn, outbound *uot.Conn, active *atomic.Bool) error {
 	data := make([]byte, buf.UDPBufferSize)
 
 	for {
@@ -124,6 +186,9 @@ func proxyPacketToUOT(inbound PacketConn, outbound *uot.Conn) error {
 		if err != nil {
 			return err
 		}
+		// Marked before it is passed on: what the client sees of it comes
+		// after.
+		active.Store(true)
 		if err := outbound.WritePacket(buf.As(data[:n]), source); err != nil {
 			return err
 		}
